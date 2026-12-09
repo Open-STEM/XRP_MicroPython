@@ -242,12 +242,20 @@ class Dashboard:
         :param rate_hz: The update rate in Hz (default: 0)
         :type rate_hz: int
         """
-        self._puppet.define_variable(name, VAR_TYPE_FLOAT, PERM_READ_ONLY)
-        try:
-            self._puppet.subscribe_variable(name, rate_hz)
-        except:
-            pass
-        self._puppet.set_variable(name, value)
+        # Define and subscribe only the first time, or when the rate changes.
+        # subscribe_variable() sends a message and restarts the update timer,
+        # so doing it on every call floods the link when set_value is called
+        # in a tight loop (seconds of dashboard lag over Bluetooth on Windows).
+        p = self._puppet
+        var_info = p._variables.get(name)
+        if var_info is None:
+            p.define_variable(name, VAR_TYPE_FLOAT, PERM_READ_ONLY)
+        if var_info is None or var_info[4] != rate_hz:
+            try:
+                p.subscribe_variable(name, rate_hz)
+            except:
+                pass
+        p.set_variable(name, value)
 
     def get_value(self, name):
         """
