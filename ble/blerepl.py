@@ -263,47 +263,6 @@ class BLEUARTStream(io.IOBase):
             waitingForTimer = True
             schedule_in(self._timer_handler, 50)
 
-def link_info(n=20):
-    """Describe the BLE link: MTU and connection interval. From the REPL:
-        import ble.blerepl as m; print(m.link_info())
-
-    MicroPython only reports the connection interval when the central changes
-    it after connecting (_IRQ_CONNECTION_UPDATE), and neither the bridge nor
-    (usually) a browser does, so it is also measured: n empty indications are
-    sent back to back and timed. Each one is sent at a connection event and
-    confirmed at the next, so one round trip is about 2 intervals.
-    """
-    u, s = uart, stream
-    if not u._connections:
-        return 'not connected'
-    # let the REPL's own output (the echo of this command) go first
-    t = time.ticks_ms()
-    while (s._tx_buf or u.inflight) and time.ticks_diff(time.ticks_ms(), t) < 2000:
-        time.sleep_ms(5)
-    rtts = []
-    for _ in range(n):
-        t0 = time.ticks_us()
-        u.write(b'')
-        while u.inflight and time.ticks_diff(time.ticks_us(), t0) < 1000000:
-            time.sleep_ms(1)
-        if u.inflight:
-            break               # no confirmation within 1 s: give up measuring
-        rtts.append(time.ticks_diff(time.ticks_us(), t0) / 1000)
-    if rtts:
-        rtts.sort()
-        med = rtts[len(rtts) // 2]
-        meas = 'about %.1f ms (indication round trip median %.1f ms, min %.1f, max %.1f, n=%d)' % (
-            med / 2, med, rtts[0], rtts[-1], len(rtts))
-    else:
-        meas = 'could not be measured (no indication confirmed)'
-    if u.conn_interval_ms is None:
-        rep = 'not reported (the central has not changed it since connecting)'
-    else:
-        rep = '%.2f ms, latency %d, supervision timeout %d ms' % (
-            u.conn_interval_ms, u.conn_latency, u.conn_timeout_ms)
-    return 'MTU %d\ninterval reported: %s\ninterval measured: %s\nupdates: %r' % (
-        u.mtu, rep, meas, u.conn_updates)
-
 def background_task():
     global uart, stream
     ble = bluetooth.BLE()
