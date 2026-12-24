@@ -12,21 +12,43 @@ except (TypeError, ModuleNotFoundError):
     pass
 from machine import I2C, Pin, Timer, disable_irq, enable_irq
 from .board import Board
-import time, math
+import time, math, json
+import micropython
 
 class IMU():
 
     _DEFAULT_IMU_INSTANCE = None
 
+    # Rest detection. The robot counts as at rest once the gyro and the accelerometer
+    # have both stayed close to their own low-pass filtered values for REST_MIN_TIME.
+    REST_GYRO_THRESHOLD = 500   # mdps, largest gyro deviation from its filtered value
+    REST_ACC_THRESHOLD = 30     # mg, largest accelerometer deviation from its filtered value
+    REST_MAX_BIAS = 5000        # mdps, a filtered rate above this is a slow turn, not a bias
+    REST_MIN_TIME = 1.5         # seconds of quiet before rest is declared
+    REST_FILTER_TAU = 0.5       # seconds, time constant of the low-pass filters
+    BIAS_FILTER_TAU = 2.0       # seconds, how fast the gyro offsets follow the filtered gyro at rest
+
+    # The gyro reads up to a few hundred dps for about 70 ms after it is reset or its rate
+    # is changed. Readings are ignored for this long so that they never reach the angles.
+    STARTUP_SETTLE_TIME = 0.2   # seconds
+
+    # Gyro offsets are kept in a file on the board's flash so they survive a power cycle.
+    OFFSET_FILE = "/imu_gyro_offsets.json"
+    OFFSET_SAVE_TIME = 5.0      # seconds at rest before the offsets are considered for saving
+    OFFSET_SAVE_THRESHOLD = 100 # mdps, only save when an offset has moved this far from the saved one
+    OFFSET_SETTLED_THRESHOLD = 30 # mdps, only save once the offsets are this close to the filtered gyro
+
     @classmethod
     def get_default_imu(cls):
         """
         Get the default XRP IMU instance. This is a singleton, so only one instance of the drivetrain will ever exist.
+
+        The gyro is no longer calibrated here. Its offsets are loaded from the board's flash
+        and are corrected automatically whenever the robot is at rest.
         """
 
         if cls._DEFAULT_IMU_INSTANCE is None:
-            cls._DEFAULT_IMU_INSTANCE = cls()  
-            cls._DEFAULT_IMU_INSTANCE.calibrate()
+            cls._DEFAULT_IMU_INSTANCE = cls()
         return cls._DEFAULT_IMU_INSTANCE
 
     def __init__(self, scl_pin: int|str = "I2C_SCL_1", sda_pin: int|str = "I2C_SDA_1", addr=LSM_ADDR_PRIMARY):
@@ -36,6 +58,12 @@ class IMU():
         # I2C values
         self.i2c = I2C(id=1, scl=Pin(scl_pin), sda=Pin(sda_pin), freq=400000)
         self.addr = addr
+
+        # Gyro offsets from the last time they were saved, or None if there are none
+        self._saved_gyro_offsets = self._load_gyro_offsets()
+        self._save_pending = False
+        # Bound once here so the timer callback can schedule it without allocating
+        self._save_gyro_offsets_ref = self._save_gyro_offsets
 
         # Initialize member variables
         self._reset_member_variables()
@@ -85,9 +113,12 @@ class IMU():
         # Vector of IMU measurements
         self.irq_v = [[0, 0, 0], [0, 0, 0]]
 
-        # Sensor offsets
-        self.gyro_offsets = [0,0,0]
+        # Sensor offsets. The gyro offsets start from the saved ones, if there are any,
+        # and are then corrected whenever the robot is at rest.
+        saved = self._saved_gyro_offsets
+        self.gyro_offsets = list(saved) if saved else [0,0,0]
         self.acc_offsets = [0,0,0]
+        self._gyro_offsets_valid = saved is not None
 
         # Scale factors when ranges are changed
         self._acc_scale_factor = 1
@@ -97,6 +128,44 @@ class IMU():
         self.running_pitch = 0
         self.running_yaw = 0
         self.running_roll = 0
+
+        # Rest detection state
+        self._rest_gyro_lp = [0,0,0]
+        self._rest_acc_lp = [0,0,0]
+        self._rest_filter_reset = True
+        self._rest_count = 0
+        self._at_rest = False
+
+    def _reset_rest_detection(self):
+        # The filters restart from the next sample and rest has to be earned again
+        self._rest_filter_reset = True
+        self._rest_count = 0
+        self._at_rest = False
+
+    def _load_gyro_offsets(self):
+        # Returns the saved gyro offsets in mdps, or None if there is no usable file
+        try:
+            with open(self.OFFSET_FILE) as f:
+                offsets = json.load(f)["gyro_offsets_mdps"]
+            if len(offsets) != 3:
+                return None
+            for value in offsets:
+                if not -self.REST_MAX_BIAS < value < self.REST_MAX_BIAS:
+                    return None
+            return [float(value) for value in offsets]
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+
+    def _save_gyro_offsets(self, _=None):
+        # Runs from the main context through micropython.schedule(), never in the timer callback
+        offsets = list(self.gyro_offsets)
+        try:
+            with open(self.OFFSET_FILE, "w") as f:
+                json.dump({"gyro_offsets_mdps": offsets}, f)
+            self._saved_gyro_offsets = offsets
+        except OSError:
+            pass
+        self._save_pending = False
 
     def _int16(self, d):
         return d if d < 0x8000 else d - 0x10000
@@ -403,6 +472,37 @@ class IMU():
         """
         self.running_roll = roll
 
+    def is_at_rest(self):
+        """
+        Check whether the IMU currently considers the robot to be at rest. While at rest,
+        the pitch, yaw and roll are held still and the gyro offsets are corrected.
+
+        :return: True if the robot has been still for long enough to count as at rest
+        :rtype: bool
+        """
+        return self._at_rest
+
+    def is_quiet(self):
+        """
+        Check whether the robot is still right now. The robot has to stay quiet for
+        REST_MIN_TIME seconds before it counts as at rest, so this becomes True first
+        and stays True while the robot is at rest.
+
+        :return: True if the latest readings show no movement
+        :rtype: bool
+        """
+        return self._rest_count > 0
+
+    def is_calibrated(self):
+        """
+        Check whether the gyro offsets are known, either loaded from the board's flash,
+        found while the robot was at rest, or set by calibrate().
+
+        :return: True if the gyro offsets are known
+        :rtype: bool
+        """
+        return self._gyro_offsets_valid
+
     def temperature(self):
         """
         Read the temperature of the LSM6DSO in degrees Celsius
@@ -510,6 +610,8 @@ class IMU():
         Do not move the robot during this time
         Assumes the board to be parallel to the ground. Please use the vertical_axis parameter if that is not correct
 
+        Calling this is optional. The gyro offsets are corrected automatically whenever the robot is at rest.
+
         :param calibration_time: The time in seconds to collect readings for
         :type calibration_time: float
         :param vertical_axis: The axis that is vertical. 0 for X, 1 for Y, 2 for Z
@@ -549,17 +651,148 @@ class IMU():
 
         self.acc_offsets = avg_vals[0]
         self.gyro_offsets = avg_vals[1]
+        self._gyro_offsets_valid = True
         self._start_timer()
 
     def _start_timer(self):
+        # Rest detection settings, converted from seconds to timer ticks
+        freq = self.timer_frequency
+        self._rest_lp_gain = min(1.0, 1 / (self.REST_FILTER_TAU * freq))
+        self._bias_gain = min(1.0, 1 / (self.BIAS_FILTER_TAU * freq))
+        self._rest_gyro_th_sq = self.REST_GYRO_THRESHOLD * self.REST_GYRO_THRESHOLD
+        self._rest_acc_th_sq = self.REST_ACC_THRESHOLD * self.REST_ACC_THRESHOLD
+        self._rest_ticks = max(1, int(self.REST_MIN_TIME * freq))
+        self._save_ticks = max(self._rest_ticks + 1, int(self.OFFSET_SAVE_TIME * freq))
+        self._settle_ticks = int(self.STARTUP_SETTLE_TIME * freq) + 1
+        self._reset_rest_detection()
+
         self.update_timer.init(freq=self.timer_frequency, callback=lambda t:self._update_imu_readings())
 
     def _stop_timer(self):
         self.update_timer.deinit()
 
+    @micropython.native
+    def _update_rest_detection(self):
+        # Decides whether the robot is at rest, and corrects the gyro offsets while it is.
+        # Returns True if the robot is at rest.
+        acc = self.irq_v[0]
+        gyro = self.irq_v[1]
+        offsets = self.gyro_offsets
+        gyro_lp = self._rest_gyro_lp
+        acc_lp = self._rest_acc_lp
+
+        # Gyro rates without the offsets, so that the filtered value is the bias itself
+        gx = gyro[0] + offsets[0]
+        gy = gyro[1] + offsets[1]
+        gz = gyro[2] + offsets[2]
+        ax = acc[0]
+        ay = acc[1]
+        az = acc[2]
+
+        if self._rest_filter_reset:
+            gyro_lp[0] = gx
+            gyro_lp[1] = gy
+            gyro_lp[2] = gz
+            acc_lp[0] = ax
+            acc_lp[1] = ay
+            acc_lp[2] = az
+            self._rest_filter_reset = False
+            return False
+
+        # Low-pass filter both sensors
+        gain = self._rest_lp_gain
+        lx = gyro_lp[0] + gain * (gx - gyro_lp[0])
+        ly = gyro_lp[1] + gain * (gy - gyro_lp[1])
+        lz = gyro_lp[2] + gain * (gz - gyro_lp[2])
+        gyro_lp[0] = lx
+        gyro_lp[1] = ly
+        gyro_lp[2] = lz
+        gx -= lx
+        gy -= ly
+        gz -= lz
+        acc_lp[0] += gain * (ax - acc_lp[0])
+        acc_lp[1] += gain * (ay - acc_lp[1])
+        acc_lp[2] += gain * (az - acc_lp[2])
+        ax -= acc_lp[0]
+        ay -= acc_lp[1]
+        az -= acc_lp[2]
+
+        # Quiet means that each sample is close to its filtered value, and that the
+        # filtered gyro is small enough to be a bias and not a slow steady turn
+        max_bias = self.REST_MAX_BIAS
+        if (gx*gx + gy*gy + gz*gz >= self._rest_gyro_th_sq
+                or ax*ax + ay*ay + az*az >= self._rest_acc_th_sq
+                or not -max_bias < lx < max_bias
+                or not -max_bias < ly < max_bias
+                or not -max_bias < lz < max_bias):
+            self._rest_count = 0
+            self._at_rest = False
+            return False
+
+        count = self._rest_count
+        if count < self._save_ticks:
+            count += 1
+            self._rest_count = count
+            if count == self._save_ticks:
+                self._request_offset_save()
+        if count < self._rest_ticks:
+            return False
+        self._at_rest = True
+
+        # At rest the filtered gyro is the bias
+        if self._gyro_offsets_valid:
+            gain = self._bias_gain
+            offsets[0] += gain * (lx - offsets[0])
+            offsets[1] += gain * (ly - offsets[1])
+            offsets[2] += gain * (lz - offsets[2])
+        else:
+            # First time, nothing to smooth from
+            offsets[0] = lx
+            offsets[1] = ly
+            offsets[2] = lz
+            self._gyro_offsets_valid = True
+        return True
+
+    def _request_offset_save(self):
+        # Called once per rest period. Saves only if the offsets have moved since the last save.
+        if self._save_pending:
+            return
+        offsets = self.gyro_offsets
+        gyro_lp = self._rest_gyro_lp
+        settled = self.OFFSET_SETTLED_THRESHOLD
+        if not (-settled < offsets[0] - gyro_lp[0] < settled
+                and -settled < offsets[1] - gyro_lp[1] < settled
+                and -settled < offsets[2] - gyro_lp[2] < settled):
+            # The offsets are still moving towards the filtered gyro, so wait and look again
+            self._rest_count = self._rest_ticks
+            return
+        saved = self._saved_gyro_offsets
+        if saved is not None:
+            threshold = self.OFFSET_SAVE_THRESHOLD
+            if (-threshold < offsets[0] - saved[0] < threshold
+                    and -threshold < offsets[1] - saved[1] < threshold
+                    and -threshold < offsets[2] - saved[2] < threshold):
+                return
+        try:
+            # Writing a file is not allowed here, so hand it to the main context
+            micropython.schedule(self._save_gyro_offsets_ref, 0)
+            self._save_pending = True
+        except RuntimeError:
+            # Schedule queue is full, the next rest period will try again
+            pass
+
     def _update_imu_readings(self):
         # Called every tick through a callback timer
         self._read_acc_gyro()
+
+        # Ignore the sensor while it settles after a reset or a rate change
+        if self._settle_ticks:
+            self._settle_ticks -= 1
+            return
+
+        # Hold the angles still while the robot is at rest, so that they cannot drift
+        if self._update_rest_detection():
+            return
 
         # Flip and swap for NanoXRP
         if self._is_nanoxrp:
