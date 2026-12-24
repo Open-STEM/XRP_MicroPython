@@ -101,6 +101,8 @@ class EncodedMotor:
         :param effort: The effort to set this motor to, from -1 to 1
         :type effort: float
         """
+        # A direct effort command ends speed control, so the update timer does not overwrite it.
+        self.target_speed = None
         if self.brake_at_zero and effort == 0:
             self.brake()
         else:
@@ -120,12 +122,14 @@ class EncodedMotor:
         Causes the motor to resist rotation.
         """
         # Exact impl of brake depends on which board is being used. 
+        self.target_speed = None
         self._motor.brake()
 
     def coast(self):
         """
         Allows the motor to spin freely.
         """
+        self.target_speed = None
         self._motor.coast()
 
     def get_position(self) -> float:
@@ -155,6 +159,8 @@ class EncodedMotor:
         Resets the encoder position back to zero.
         """
         self._encoder.reset_encoder_position()
+        # Keep the speed measurement from seeing the jump back to zero as one huge step.
+        self.prev_position = 0
 
     def _counts_per_update_to_rpm(self, counts: float) -> float:
         # counts moved in one update period -> revolutions per minute
