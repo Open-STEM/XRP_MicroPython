@@ -15,6 +15,10 @@ Feel free to read through, import, and use any of the below sample code:
     :caption: XRPExamples/led_example.py
     :linenos:
 
+.. literalinclude:: ../XRPExamples/imu_rest_example.py
+    :caption: XRPExamples/imu_rest_example.py
+    :linenos:
+
 .. literalinclude:: ../XRPExamples/webserver_example.py
     :caption: XRPExamples/webserver_example.py
     :linenos:

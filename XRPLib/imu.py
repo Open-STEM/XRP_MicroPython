@@ -482,6 +482,17 @@ class IMU():
         """
         return self._at_rest
 
+    def is_quiet(self):
+        """
+        Check whether the robot is still right now. The robot has to stay quiet for
+        REST_MIN_TIME seconds before it counts as at rest, so this becomes True first
+        and stays True while the robot is at rest.
+
+        :return: True if the latest readings show no movement
+        :rtype: bool
+        """
+        return self._rest_count > 0
+
     def is_calibrated(self):
         """
         Check whether the gyro offsets are known, either loaded from the board's flash,
