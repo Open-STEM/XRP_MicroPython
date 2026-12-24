@@ -28,6 +28,10 @@ class IMU():
     REST_FILTER_TAU = 0.5       # seconds, time constant of the low-pass filters
     BIAS_FILTER_TAU = 2.0       # seconds, how fast the gyro offsets follow the filtered gyro at rest
 
+    # The gyro reads up to a few hundred dps for about 70 ms after it is reset or its rate
+    # is changed. Readings are ignored for this long so that they never reach the angles.
+    STARTUP_SETTLE_TIME = 0.2   # seconds
+
     # Gyro offsets are kept in a file on the board's flash so they survive a power cycle.
     OFFSET_FILE = "/imu_gyro_offsets.json"
     OFFSET_SAVE_TIME = 5.0      # seconds at rest before the offsets are considered for saving
@@ -644,8 +648,11 @@ class IMU():
         freq = self.timer_frequency
         self._rest_lp_gain = min(1.0, 1 / (self.REST_FILTER_TAU * freq))
         self._bias_gain = min(1.0, 1 / (self.BIAS_FILTER_TAU * freq))
+        self._rest_gyro_th_sq = self.REST_GYRO_THRESHOLD * self.REST_GYRO_THRESHOLD
+        self._rest_acc_th_sq = self.REST_ACC_THRESHOLD * self.REST_ACC_THRESHOLD
         self._rest_ticks = max(1, int(self.REST_MIN_TIME * freq))
         self._save_ticks = max(self._rest_ticks + 1, int(self.OFFSET_SAVE_TIME * freq))
+        self._settle_ticks = int(self.STARTUP_SETTLE_TIME * freq) + 1
         self._reset_rest_detection()
 
         self.update_timer.init(freq=self.timer_frequency, callback=lambda t:self._update_imu_readings())
@@ -653,6 +660,7 @@ class IMU():
     def _stop_timer(self):
         self.update_timer.deinit()
 
+    @micropython.native
     def _update_rest_detection(self):
         # Decides whether the robot is at rest, and corrects the gyro offsets while it is.
         # Returns True if the robot is at rest.
@@ -700,11 +708,9 @@ class IMU():
 
         # Quiet means that each sample is close to its filtered value, and that the
         # filtered gyro is small enough to be a bias and not a slow steady turn
-        gyro_th = self.REST_GYRO_THRESHOLD
-        acc_th = self.REST_ACC_THRESHOLD
         max_bias = self.REST_MAX_BIAS
-        if (gx*gx + gy*gy + gz*gz >= gyro_th * gyro_th
-                or ax*ax + ay*ay + az*az >= acc_th * acc_th
+        if (gx*gx + gy*gy + gz*gz >= self._rest_gyro_th_sq
+                or ax*ax + ay*ay + az*az >= self._rest_acc_th_sq
                 or not -max_bias < lx < max_bias
                 or not -max_bias < ly < max_bias
                 or not -max_bias < lz < max_bias):
@@ -767,6 +773,11 @@ class IMU():
     def _update_imu_readings(self):
         # Called every tick through a callback timer
         self._read_acc_gyro()
+
+        # Ignore the sensor while it settles after a reset or a rate change
+        if self._settle_ticks:
+            self._settle_ticks -= 1
+            return
 
         # Hold the angles still while the robot is at rest, so that they cannot drift
         if self._update_rest_detection():
