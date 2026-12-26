@@ -33,7 +33,8 @@ class IMU():
     STARTUP_SETTLE_TIME = 0.2   # seconds
 
     # Gyro offsets are kept in a file on the board's flash so they survive a power cycle.
-    OFFSET_FILE = "/imu_gyro_offsets.json"
+    # The file sits next to the library, so it does not clutter the user's own files.
+    OFFSET_FILE = "/lib/XRPLib/imu_gyro_offsets.json"
     OFFSET_SAVE_TIME = 5.0      # seconds at rest before the offsets are considered for saving
     OFFSET_SAVE_THRESHOLD = 100 # mdps, only save when an offset has moved this far from the saved one
     OFFSET_SETTLED_THRESHOLD = 30 # mdps, only save once the offsets are this close to the filtered gyro
