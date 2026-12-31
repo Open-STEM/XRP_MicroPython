@@ -240,10 +240,31 @@ class Puppet:
             except (OSError, AttributeError):
                 pass
             self._stdin_poll = None
+    def refresh_transport(self):
+        """
+        In AUTO mode, choose BLE or USB_STDIO again from the current connection.
+
+        The puppet is a singleton that lives as long as the REPL session, and
+        the XRP no longer reboots when XRPWeb stops a program or switches from
+        USB to Bluetooth. Without this, a puppet created during a USB session
+        keeps writing packets to stdout after the switch, where they show up as
+        binary text in the Bluetooth shell and never reach the dashboard.
+        """
+        if self._transport_mode != 'AUTO':
+            return
+        if self._transport_type == 'USB_STDIO':
+            self._stop_poll_timer()
+        elif self._transport is not None:
+            self._transport.clear_data_callback()
+        self._transport = None
+        self._transport_type = None
+        self._init_transport()
+
     def start(self):
         """
-        Start the STDIO polling.
+        Re-check the transport (AUTO mode) and start the STDIO polling.
         """
+        self.refresh_transport()
         if self._transport_type == 'USB_STDIO':
             self._start_poll_timer()
 
