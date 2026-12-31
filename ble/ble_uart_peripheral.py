@@ -106,6 +106,11 @@ class BLEUART:
         ((self._tx_handle, self._rx_handle, self._data_rx_handle, self._data_tx_handle),) = self._ble.gatts_register_services((_UART_SERVICE,))
         # Increase the size of the rx buffer and enable append mode.
         self._ble.gatts_set_buffer(self._rx_handle, rxbuf, True)
+        # Without this a write to the data characteristic is cut to 20 bytes.
+        # 512 is the most a characteristic can hold (an XPP packet is up to 261
+        # bytes, XRPWeb's file writes up to 494). Not append mode: each write is
+        # read in its own IRQ.
+        self._ble.gatts_set_buffer(self._data_rx_handle, 512)
         self._connections = set()
         self._rx_buffer = bytearray()
         self._handler = None
